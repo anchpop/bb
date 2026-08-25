@@ -333,7 +333,7 @@ describe("ServerConnection", () => {
 
       await vi.advanceTimersByTimeAsync(5_000);
       expect(socket.send).toHaveBeenCalledWith(
-        JSON.stringify({ type: "heartbeat" }),
+        JSON.stringify({ type: "heartbeat", wantAck: true }),
       );
       expect(logger.warn).not.toHaveBeenCalled();
 
@@ -348,6 +348,74 @@ describe("ServerConnection", () => {
           websocketReadyState: 1,
         }),
         "Host daemon heartbeat timer delayed",
+      );
+    } finally {
+      await connection.shutdown();
+    }
+  });
+
+  it("forces a reconnect after consecutive unacked heartbeats once the server has acked", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { connection, logger, webSocket } = createConnectionFixture({
+      heartbeatIntervalMs: 5_000,
+      leaseTimeoutMs: 30_000,
+    });
+    try {
+      await connection.start();
+      const socket = webSocket.sockets[0];
+      if (!socket) {
+        throw new Error("Expected test socket");
+      }
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(socket.send).toHaveBeenCalledWith(
+        JSON.stringify({ type: "heartbeat", wantAck: true }),
+      );
+      socket.onmessage?.({ data: JSON.stringify({ type: "heartbeat-ack" }) });
+
+      // The server goes silent. Three heartbeats go unacked; the next tick
+      // reconnects instead of sending a fourth into a possibly-dead socket.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(socket.reconnect).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          heartbeatsSentSinceLastAck: 3,
+          sessionId: "session-1",
+        }),
+        "No heartbeat ack from server; forcing websocket reconnect",
+      );
+      expect(socket.reconnect).toHaveBeenCalledWith(
+        4000,
+        "heartbeat-ack-timeout",
+      );
+    } finally {
+      await connection.shutdown();
+    }
+  });
+
+  it("never forces a reconnect when the server has not acked any heartbeat", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { connection, logger, webSocket } = createConnectionFixture({
+      heartbeatIntervalMs: 5_000,
+      leaseTimeoutMs: 30_000,
+    });
+    try {
+      await connection.start();
+      const socket = webSocket.sockets[0];
+      if (!socket) {
+        throw new Error("Expected test socket");
+      }
+
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(socket.reconnect).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        "No heartbeat ack from server; forcing websocket reconnect",
       );
     } finally {
       await connection.shutdown();

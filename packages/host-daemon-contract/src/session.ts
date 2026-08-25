@@ -592,6 +592,13 @@ export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
       reason: hostDaemonSessionCloseReasonSchema,
     })
     .strict(),
+  // Reply to a heartbeat that carried wantAck: true. Only ever sent to
+  // daemons that asked for it, so daemons with older schemas never see it.
+  z
+    .object({
+      type: z.literal("heartbeat-ack"),
+    })
+    .strict(),
   hostDaemonOnlineRpcRequestMessageSchema,
   hostDaemonWatchSetReplaceMessageSchema,
   hostDaemonConnectSharesReplaceMessageSchema,
@@ -608,6 +615,11 @@ export type HostDaemonServerWsMessage = z.infer<
 const hostDaemonHeartbeatMessageSchema = z
   .object({
     type: z.literal("heartbeat"),
+    // Opt-in liveness: a daemon that sets wantAck expects a heartbeat-ack
+    // back and will force a reconnect if acks stop arriving. Optional so
+    // older daemons (which omit it) and older servers (which ignore unknown
+    // heartbeats' absence of the field) are unaffected.
+    wantAck: z.boolean().optional(),
   })
   .strict();
 

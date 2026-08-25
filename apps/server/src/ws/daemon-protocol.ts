@@ -119,6 +119,13 @@ export function onDaemonSocketMessage(
           session.leaseExpiresAt + 1,
         ),
       );
+      if (result.data.type === "heartbeat" && result.data.wantAck === true) {
+        // The daemon uses this reply as its liveness signal: a half-open
+        // socket (e.g. edge-terminated after a server restart) accepts
+        // outbound heartbeats forever, so send-side success proves nothing.
+        args.socket.send(JSON.stringify({ type: "heartbeat-ack" }));
+        return;
+      }
       if (result.data.type === "environment-change") {
         notifyDaemonEnvironmentChange(deps, {
           hostId: args.hostId,

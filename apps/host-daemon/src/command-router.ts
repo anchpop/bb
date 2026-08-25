@@ -86,6 +86,22 @@ export interface CommandRouterOptions {
 
 const HOST_COMMAND_LIFECYCLE_LOG_THRESHOLD_MS = 1_000;
 
+// Idempotent, side-effect-free reads that clients poll. When several
+// identical requests are in flight at once (every open view polls
+// status/pull-request on its own schedule, and slow responses invite
+// retries), running each one separately multiplies subprocess work for
+// byte-identical answers — under load that positive feedback is what
+// collapses the command pipeline. Identical concurrent requests share one
+// execution instead.
+const COALESCABLE_READ_COMMAND_TYPES = new Set<HostDaemonRpcCommand["type"]>([
+  "workspace.status",
+  "workspace.pull_request",
+  "workspace.diff",
+  "workspace.diffFiles",
+  "provider.list_models",
+  "provider.health",
+]);
+
 function elapsedMs(startedAtMs: number): number {
   return performance.now() - startedAtMs;
 }
@@ -104,6 +120,13 @@ export class CommandRouter {
   // concurrently, so commands on different threads never wait on each other.
   private readonly threadLaneTails = new Map<string, Promise<void>>();
   private readonly threadTurnLaneTails = new Map<string, Promise<void>>();
+  // In-flight idempotent reads keyed by their full serialized command, so
+  // identical concurrent polls share one execution. Entries are removed as
+  // soon as the shared task settles — this is coalescing, not caching.
+  private readonly inflightCoalescableReads = new Map<
+    string,
+    Promise<HostDaemonRpcResultForCommand>
+  >();
 
   constructor(private readonly options: CommandRouterOptions) {
     this.logger = options.logger;
@@ -156,6 +179,28 @@ export class CommandRouter {
   }
 
   private executeHostRpcCommand(
+    command: HostDaemonRpcCommand,
+  ): Promise<HostDaemonRpcResultForCommand> {
+    if (!COALESCABLE_READ_COMMAND_TYPES.has(command.type)) {
+      return this.executeHostRpcCommandUncoalesced(command);
+    }
+    const key = JSON.stringify(command);
+    const existing = this.inflightCoalescableReads.get(key);
+    if (existing) {
+      return existing;
+    }
+    const task = this.executeHostRpcCommandUncoalesced(command);
+    this.inflightCoalescableReads.set(key, task);
+    const cleanup = () => {
+      if (this.inflightCoalescableReads.get(key) === task) {
+        this.inflightCoalescableReads.delete(key);
+      }
+    };
+    task.then(cleanup, cleanup);
+    return task;
+  }
+
+  private executeHostRpcCommandUncoalesced(
     command: HostDaemonRpcCommand,
   ): Promise<HostDaemonRpcResultForCommand> {
     if (isHostDaemonCommand(command)) {

@@ -147,6 +147,13 @@ export class ServerConnection {
   private websocket: ReconnectingWebSocketLike | null = null;
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private lastHeartbeatTickAt: number | null = null;
+  // Liveness watchdog state. The watchdog only arms once the server has
+  // proven it speaks acks (sticky across reconnects — this also catches a
+  // reconnect that lands on a dead edge socket and never gets its FIRST
+  // ack), so servers without ack support are unaffected.
+  private serverSupportsHeartbeatAcks = false;
+  private lastHeartbeatAckAt: number | null = null;
+  private heartbeatsSentSinceLastAck = 0;
   private stopped = false;
   private sessionCloseHandler: SessionCloseHandler | undefined;
   private fatalConnectError: ServerResponseError | null = null;
@@ -603,6 +610,13 @@ export class ServerConnection {
       return;
     }
 
+    if (message.data.type === "heartbeat-ack") {
+      this.serverSupportsHeartbeatAcks = true;
+      this.lastHeartbeatAckAt = Date.now();
+      this.heartbeatsSentSinceLastAck = 0;
+      return;
+    }
+
     if (message.data.type === "session-close") {
       this.handleSessionCloseMessage(message.data.reason);
       return;
@@ -727,6 +741,8 @@ export class ServerConnection {
     }
 
     this.lastHeartbeatTickAt = Date.now();
+    this.lastHeartbeatAckAt = null;
+    this.heartbeatsSentSinceLastAck = 0;
     this.heartbeatInterval = setInterval(() => {
       const session = this.session;
       if (!session) {
@@ -772,7 +788,32 @@ export class ServerConnection {
         return;
       }
 
-      this.sendMessage({ type: "heartbeat" });
+      // A half-open socket (e.g. the tunnel edge kept our TCP connection
+      // alive across a server restart) accepts these sends indefinitely, so
+      // send-side success proves nothing. Once the server has ever acked a
+      // heartbeat, treat consecutive unacked heartbeats as a dead link and
+      // force a fresh connection (which opens a fresh session).
+      if (
+        this.serverSupportsHeartbeatAcks &&
+        this.heartbeatsSentSinceLastAck >= 3
+      ) {
+        this.options.logger.warn(
+          {
+            heartbeatsSentSinceLastAck: this.heartbeatsSentSinceLastAck,
+            heartbeatIntervalMs: session.heartbeatIntervalMs,
+            lastHeartbeatAckAt: this.lastHeartbeatAckAt,
+            sessionId: session.sessionId,
+            websocketReadyState: this.websocket.readyState,
+          },
+          "No heartbeat ack from server; forcing websocket reconnect",
+        );
+        this.heartbeatsSentSinceLastAck = 0;
+        this.websocket.reconnect(4000, "heartbeat-ack-timeout");
+        return;
+      }
+
+      this.heartbeatsSentSinceLastAck += 1;
+      this.sendMessage({ type: "heartbeat", wantAck: true });
     }, this.session.heartbeatIntervalMs);
   }
 
